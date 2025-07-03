@@ -10,6 +10,10 @@
 (define-constant err-already-revealed (err u106))
 (define-constant err-not-yet-revealed (err u107))
 
+(define-constant err-not-staked (err u302))
+(define-constant err-already-staked (err u303))
+(define-constant err-insufficient-rewards (err u304))
+
 (define-data-var last-token-id uint u0)
 (define-data-var mint-limit uint u1000)
 (define-data-var mint-price uint u1000000)
@@ -245,4 +249,103 @@
     }
     context
   )
+)
+
+
+(define-trait nft-trait
+  (
+    (get-token-owner (uint) (response (optional principal) uint))
+    (transfer (uint principal principal) (response bool uint))
+  )
+)
+
+
+
+(define-map staked-nfts
+  { nft-contract: principal, token-id: uint }
+  {
+    owner: principal,
+    stake-time: uint,
+    last-claim: uint,
+    is-revealed: bool
+  }
+)
+
+(define-map user-stakes principal (list 50 { nft-contract: principal, token-id: uint }))
+(define-map reward-rates principal uint)
+
+(define-data-var base-reward-rate uint u100)
+(define-data-var unrevealed-multiplier uint u150)
+(define-data-var reward-token-balance uint u1000000000)
+
+(define-public (stake-nft (nft-contract <nft-trait>) (token-id uint) (is-revealed bool))
+  (let ((nft-owner (unwrap! (unwrap! (contract-call? nft-contract get-token-owner token-id) (err u999)) (err u999)))
+        (stake-key { nft-contract: (contract-of nft-contract), token-id: token-id }))
+    (asserts! (is-eq tx-sender nft-owner) err-not-token-owner)
+    (asserts! (is-none (map-get? staked-nfts stake-key)) err-already-staked)
+    (try! (contract-call? nft-contract transfer token-id tx-sender (as-contract tx-sender)))
+    (map-set staked-nfts stake-key
+      {
+        owner: tx-sender,
+        stake-time: stacks-block-height,
+        last-claim: stacks-block-height,
+        is-revealed: is-revealed
+      })
+    (ok true)
+  )
+)
+
+(define-public (unstake-nft (nft-contract <nft-trait>) (token-id uint))
+  (let ((stake-key { nft-contract: (contract-of nft-contract), token-id: token-id })
+        (stake-info (unwrap! (map-get? staked-nfts stake-key) err-not-staked)))
+    (asserts! (is-eq tx-sender (get owner stake-info)) err-not-token-owner)
+    (try! (claim-rewards-internal nft-contract token-id))
+    (try! (as-contract (contract-call? nft-contract transfer token-id tx-sender (get owner stake-info))))
+    (map-delete staked-nfts stake-key)
+    (ok true)
+  )
+)
+
+(define-public (claim-rewards (nft-contract <nft-trait>) (token-id uint))
+  (claim-rewards-internal nft-contract token-id)
+)
+
+(define-private (claim-rewards-internal (nft-contract <nft-trait>) (token-id uint))
+  (let ((stake-key { nft-contract: (contract-of nft-contract), token-id: token-id })
+        (stake-info (unwrap! (map-get? staked-nfts stake-key) err-not-staked))
+        (blocks-staked (- stacks-block-height (get last-claim stake-info)))
+        (base-reward (* blocks-staked (var-get base-reward-rate)))
+        (multiplier (if (get is-revealed stake-info) u100 (var-get unrevealed-multiplier)))
+        (total-reward (/ (* base-reward multiplier) u100)))
+    (asserts! (is-eq tx-sender (get owner stake-info)) err-not-token-owner)
+    (asserts! (<= total-reward (var-get reward-token-balance)) err-insufficient-rewards)
+    (var-set reward-token-balance (- (var-get reward-token-balance) total-reward))
+    (try! (stx-transfer? total-reward (as-contract tx-sender) tx-sender))
+    (map-set staked-nfts stake-key (merge stake-info { last-claim: stacks-block-height }))
+    (ok total-reward)
+  )
+)
+
+(define-read-only (get-pending-rewards (nft-contract principal) (token-id uint))
+  (let ((stake-key { nft-contract: nft-contract, token-id: token-id })
+        (stake-info (map-get? staked-nfts stake-key)))
+    (match stake-info
+      info (let ((blocks-staked (- stacks-block-height (get last-claim info)))
+                 (base-reward (* blocks-staked (var-get base-reward-rate)))
+                 (multiplier (if (get is-revealed info) u100 (var-get unrevealed-multiplier))))
+             (some (/ (* base-reward multiplier) u100)))
+      none
+    )
+  )
+)
+
+(define-public (fund-rewards)
+  (begin
+    (var-set reward-token-balance (+ (var-get reward-token-balance) stx-liquid-supply))
+    (ok true)
+  )
+)
+
+(define-read-only (get-stake-info (nft-contract principal) (token-id uint))
+  (map-get? staked-nfts { nft-contract: nft-contract, token-id: token-id })
 )
