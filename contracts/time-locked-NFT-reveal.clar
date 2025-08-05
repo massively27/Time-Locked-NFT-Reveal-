@@ -9,6 +9,8 @@
 (define-constant err-invalid-reveal-time (err u105))
 (define-constant err-already-revealed (err u106))
 (define-constant err-not-yet-revealed (err u107))
+(define-constant err-condition-not-met (err u108))
+(define-constant err-invalid-condition-type (err u109))
 
 (define-constant err-not-staked (err u302))
 (define-constant err-already-staked (err u303))
@@ -24,6 +26,8 @@
 (define-map token-revealed uint bool)
 (define-map token-custom-metadata uint (string-ascii 256))
 (define-map user-mint-count principal uint)
+(define-map token-reveal-conditions uint { condition-type: uint, threshold: uint, is-active: bool })
+(define-map condition-met-count uint uint)
 
 (define-read-only (get-last-token-id)
   (var-get last-token-id)
@@ -50,9 +54,12 @@
 )
 
 (define-read-only (can-reveal-token (token-id uint))
-  (let ((reveal-time (map-get? token-reveal-times token-id)))
+  (let ((reveal-time (map-get? token-reveal-times token-id))
+        (condition (map-get? token-reveal-conditions token-id)))
     (match reveal-time
-      time (>= stacks-block-height time)
+      time (if (is-some condition)
+             (and (>= stacks-block-height time) (check-reveal-condition token-id))
+             (>= stacks-block-height time))
       false
     )
   )
@@ -60,6 +67,28 @@
 
 (define-read-only (get-user-mint-count (user principal))
   (default-to u0 (map-get? user-mint-count user))
+)
+
+(define-read-only (check-reveal-condition (token-id uint))
+  (let ((condition (map-get? token-reveal-conditions token-id)))
+    (match condition
+      cond (let ((condition-type (get condition-type cond))
+                 (threshold (get threshold cond))
+                 (is-active (get is-active cond)))
+             (if is-active
+               (if (is-eq condition-type u1)
+                 (>= (var-get last-token-id) threshold)
+                 (if (is-eq condition-type u2)
+                   (>= (default-to u0 (map-get? condition-met-count condition-type)) threshold)
+                   false))
+               true))
+      true
+    )
+  )
+)
+
+(define-read-only (get-reveal-condition (token-id uint))
+  (map-get? token-reveal-conditions token-id)
 )
 
 ;; (define-read-only (get-token-uri (token-id uint))
@@ -143,10 +172,12 @@
 (define-public (reveal-token (token-id uint))
   (let ((token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found))
         (reveal-time (unwrap! (map-get? token-reveal-times token-id) err-nft-not-found))
-        (already-revealed (is-token-revealed token-id)))
+        (already-revealed (is-token-revealed token-id))
+        (can-reveal (can-reveal-token token-id)))
     (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
     (asserts! (>= stacks-block-height reveal-time) err-not-yet-revealed)
     (asserts! (not already-revealed) err-already-revealed)
+    (asserts! can-reveal err-condition-not-met)
     (map-set token-revealed token-id true)
     (ok true)
   )
@@ -343,6 +374,34 @@
   (begin
     (var-set reward-token-balance (+ (var-get reward-token-balance) stx-liquid-supply))
     (ok true)
+  )
+)
+
+(define-public (set-reveal-condition (token-id uint) (condition-type uint) (threshold uint))
+  (let ((token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not (is-token-revealed token-id)) err-already-revealed)
+    (asserts! (<= condition-type u2) err-invalid-condition-type)
+    (asserts! (> threshold u0) err-invalid-condition-type)
+    (map-set token-reveal-conditions token-id 
+      { condition-type: condition-type, threshold: threshold, is-active: true })
+    (ok true)
+  )
+)
+
+(define-public (remove-reveal-condition (token-id uint))
+  (let ((token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not (is-token-revealed token-id)) err-already-revealed)
+    (map-delete token-reveal-conditions token-id)
+    (ok true)
+  )
+)
+
+(define-public (trigger-condition-milestone (condition-type uint))
+  (let ((current-count (default-to u0 (map-get? condition-met-count condition-type))))
+    (map-set condition-met-count condition-type (+ current-count u1))
+    (ok (+ current-count u1))
   )
 )
 
