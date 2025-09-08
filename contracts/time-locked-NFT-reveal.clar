@@ -12,6 +12,12 @@
 (define-constant err-condition-not-met (err u108))
 (define-constant err-invalid-condition-type (err u109))
 
+(define-constant err-already-rented (err u200))
+(define-constant err-not-rented (err u201))
+(define-constant err-rental-expired (err u202))
+(define-constant err-rental-active (err u203))
+(define-constant err-insufficient-payment (err u204))
+
 (define-constant err-not-staked (err u302))
 (define-constant err-already-staked (err u303))
 (define-constant err-insufficient-rewards (err u304))
@@ -28,6 +34,8 @@
 (define-map user-mint-count principal uint)
 (define-map token-reveal-conditions uint { condition-type: uint, threshold: uint, is-active: bool })
 (define-map condition-met-count uint uint)
+(define-map token-rentals uint { renter: principal, rental-price: uint, rental-end: uint, is-active: bool })
+(define-map rental-earnings principal uint)
 
 (define-read-only (get-last-token-id)
   (var-get last-token-id)
@@ -89,6 +97,23 @@
 
 (define-read-only (get-reveal-condition (token-id uint))
   (map-get? token-reveal-conditions token-id)
+)
+
+(define-read-only (get-rental-info (token-id uint))
+  (map-get? token-rentals token-id)
+)
+
+(define-read-only (is-rental-active (token-id uint))
+  (let ((rental (map-get? token-rentals token-id)))
+    (match rental
+      rental-info (and (get is-active rental-info) (> (get rental-end rental-info) stacks-block-height))
+      false
+    )
+  )
+)
+
+(define-read-only (get-rental-earnings (user principal))
+  (default-to u0 (map-get? rental-earnings user))
 )
 
 ;; (define-read-only (get-token-uri (token-id uint))
@@ -407,4 +432,61 @@
 
 (define-read-only (get-stake-info (nft-contract principal) (token-id uint))
   (map-get? staked-nfts { nft-contract: nft-contract, token-id: token-id })
+)
+
+(define-public (list-for-rent (token-id uint) (rental-price uint) (rental-duration uint))
+  (let ((token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found))
+        (rental-end (+ stacks-block-height rental-duration)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (is-none (map-get? token-rentals token-id)) err-already-rented)
+    (asserts! (> rental-price u0) err-insufficient-payment)
+    (asserts! (> rental-duration u0) err-insufficient-payment)
+    (map-set token-rentals token-id 
+      { renter: tx-sender, rental-price: rental-price, rental-end: rental-end, is-active: false })
+    (ok true)
+  )
+)
+
+(define-public (rent-nft (token-id uint))
+  (let ((rental (unwrap! (map-get? token-rentals token-id) err-not-rented))
+        (token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found))
+        (rental-price (get rental-price rental))
+        (rental-end (get rental-end rental)))
+    (asserts! (not (get is-active rental)) err-already-rented)
+    (asserts! (> rental-end stacks-block-height) err-rental-expired)
+    (asserts! (not (is-eq tx-sender token-owner)) err-not-token-owner)
+    (try! (stx-transfer? rental-price tx-sender token-owner))
+    (map-set token-rentals token-id (merge rental { renter: tx-sender, is-active: true }))
+    (map-set rental-earnings token-owner (+ (get-rental-earnings token-owner) rental-price))
+    (ok true)
+  )
+)
+
+(define-public (end-rental (token-id uint))
+  (let ((rental (unwrap! (map-get? token-rentals token-id) err-not-rented))
+        (token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found)))
+    (asserts! (or (is-eq tx-sender token-owner) (is-eq tx-sender (get renter rental))) err-not-token-owner)
+    (asserts! (get is-active rental) err-not-rented)
+    (map-set token-rentals token-id (merge rental { is-active: false }))
+    (ok true)
+  )
+)
+
+(define-public (cancel-rental-listing (token-id uint))
+  (let ((rental (unwrap! (map-get? token-rentals token-id) err-not-rented))
+        (token-owner (unwrap! (nft-get-owner? time-locked-nft token-id) err-nft-not-found)))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not (get is-active rental)) err-rental-active)
+    (map-delete token-rentals token-id)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-rental-earnings)
+  (let ((earnings (get-rental-earnings tx-sender)))
+    (asserts! (> earnings u0) err-insufficient-payment)
+    (map-set rental-earnings tx-sender u0)
+    (try! (stx-transfer? earnings (as-contract tx-sender) tx-sender))
+    (ok earnings)
+  )
 )
